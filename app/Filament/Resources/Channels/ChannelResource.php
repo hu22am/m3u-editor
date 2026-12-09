@@ -30,6 +30,7 @@ use App\Services\LogoCacheService;
 use App\Services\PlaylistService;
 use App\Support\ChannelNumber;
 use App\Traits\HasUserFiltering;
+use Closure;
 use EslamRedaDiv\FilamentCopilot\Contracts\CopilotResource;
 use Exception;
 use Filament\Actions\Action;
@@ -79,6 +80,14 @@ class ChannelResource extends Resource implements CopilotResource
 {
     use HasCopilotSupport;
     use HasUserFiltering;
+
+    /**
+     * Suggested TVG Type values: the Xtream live stream types plus the common M3U tvg-type
+     * values. The field stays free text, so any other value can still be entered.
+     *
+     * @var list<string>
+     */
+    public const TVG_TYPE_SUGGESTIONS = [...Channel::XTREAM_LIVE_STREAM_TYPES, 'movies', 'tvshows'];
 
     protected static ?string $model = Channel::class;
 
@@ -188,7 +197,7 @@ class ChannelResource extends Resource implements CopilotResource
             ImageColumn::make('logo')
                 ->label(__('Logo'))
                 ->checkFileExistence(false)
-                ->size('inherit', 'inherit')
+                ->size('inherit')
                 ->extraImgAttributes(fn ($record): array => [
                     'style' => 'height:2.5rem; width:auto; border-radius:4px;', // Live channel style
                 ])
@@ -231,7 +240,7 @@ class ChannelResource extends Resource implements CopilotResource
                 }),
             ToggleColumn::make('can_merge')
                 ->label(__('Merge Enabled'))
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             IconColumn::make('last_scrubber_live')
                 ->label(__('Scrubber'))
@@ -268,7 +277,7 @@ class ChannelResource extends Resource implements CopilotResource
 
                     return $query->orderByRaw("COALESCE(stream_id_custom, stream_id) {$direction}");
                 })
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('title_custom')
                 ->label(__('Title'))
                 ->rules(['min:0', 'max:255'])
@@ -279,7 +288,7 @@ class ChannelResource extends Resource implements CopilotResource
 
                     return $query->orderByRaw("COALESCE(title_custom, title) {$direction}");
                 })
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('name_custom')
                 ->label(__('Name'))
                 ->rules(['min:0', 'max:255'])
@@ -310,13 +319,13 @@ class ChannelResource extends Resource implements CopilotResource
                 ->type('url')
                 ->placeholder(fn ($record) => $record->url)
                 ->searchable()
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('shift')
                 ->label(__('Time Shift'))
                 ->rules(['numeric', 'min:0'])
                 ->type('number')
                 ->placeholder(__('Time Shift'))
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             TextColumn::make('group')
                 ->hidden(fn () => ! $showGroup)
@@ -342,7 +351,7 @@ class ChannelResource extends Resource implements CopilotResource
                 ->hidden($minimal),
             ToggleColumn::make('probe_enabled')
                 ->label(__('Probe Enabled'))
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             IconColumn::make('is_proxy_enabled')
                 ->label(__('Proxy'))
@@ -359,6 +368,7 @@ class ChannelResource extends Resource implements CopilotResource
             ProbeStatusColumn::make(),
             ToggleColumn::make('epg_map_enabled')
                 ->label(__('Mapping Enabled'))
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             TextColumn::make('epgChannel.name')
                 ->label(__('EPG Channel'))
@@ -394,7 +404,7 @@ class ChannelResource extends Resource implements CopilotResource
                 ->label(__('EPG Shift'))
                 ->rules(['numeric'])
                 ->placeholder(__('EPG Shift'))
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             SelectColumn::make('logo_type')
                 ->label(__('Preferred Icon'))
@@ -403,7 +413,7 @@ class ChannelResource extends Resource implements CopilotResource
                     'epg' => 'EPG',
                 ])
                 ->sortable()
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextColumn::make('lang')
                 ->searchable()
                 ->toggleable(isToggledHiddenByDefault: true)
@@ -616,15 +626,14 @@ class ChannelResource extends Resource implements CopilotResource
                             ->searchable()
                             ->disabled(fn (Get $get) => $get('playlist') === null),
                     ])
-                    ->action(function (Collection $records, array $data): void {
-                        $filtered = $records->where('playlist_id', $data['playlist']);
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         $group = Group::findOrFail($data['group']);
-                        foreach ($filtered as $record) {
-                            $record->update([
+                        PlaylistService::lazySelectedRecords($recordsQuery, fn (Builder $query) => $query->where('playlist_id', $data['playlist']))
+                            ->each(fn (Channel $channel) => $channel->update([
                                 'group' => $group->name,
                                 'group_id' => $group->id,
-                            ]);
-                        }
+                            ]));
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -649,9 +658,11 @@ class ChannelResource extends Resource implements CopilotResource
                                 ->default(1)
                                 ->required(),
                         ])
-                        ->action(function (Collection $records, array $data): void {
+                        ->fetchSelectedRecords(false)
+                        ->action(function (Builder $recordsQuery, array $data): void {
                             $start = (int) $data['start'];
-                            SortFacade::bulkRecountChannels($records, $start);
+                            $channels = Channel::whereKey(PlaylistService::selectedRecordIds($recordsQuery))->get(['id', 'sort']);
+                            SortFacade::bulkRecountChannels($channels, $start);
                             SyncPlexDvrJob::dispatchIfConfigured(trigger: 'channel_recount');
                         })
                         ->after(function ($livewire) {
@@ -682,8 +693,9 @@ class ChannelResource extends Resource implements CopilotResource
                             ->searchable(),
 
                     ])
-                    ->action(function (Collection $records, array $data): void {
-                        Channel::whereIn('id', $records->pluck('id')->toArray())
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
+                        Channel::whereKey(PlaylistService::selectedRecordIds($recordsQuery))
                             ->update([
                                 'logo_type' => $data['logo_type'],
                             ]);
@@ -713,8 +725,9 @@ class ChannelResource extends Resource implements CopilotResource
                                 AssetPickerAction::browse('logo'),
                             ]),
                     ])
-                    ->action(function (Collection $records, array $data): void {
-                        Channel::whereIn('id', $records->pluck('id')->toArray())
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
+                        Channel::whereKey(PlaylistService::selectedRecordIds($recordsQuery))
                             ->update([
                                 'logo' => empty($data['logo']) ? null : $data['logo'],
                             ]);
@@ -733,14 +746,21 @@ class ChannelResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Apply URL')),
                 BulkAction::make('refresh_logo_cache')
                     ->label(__('Refresh logo cache (selected)'))
-                    ->action(function (Collection $records): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
                         $urls = [];
 
-                        foreach ($records as $record) {
-                            $urls[] = $record->logo;
-                            $urls[] = $record->logo_internal;
-                            $urls[] = $record->epgChannel?->icon_custom;
-                            $urls[] = $record->epgChannel?->icon;
+                        foreach (array_chunk(PlaylistService::selectedRecordIds($recordsQuery), 500) as $ids) {
+                            $channels = Channel::whereKey($ids)
+                                ->with(['epgChannel' => fn ($query) => $query->select('id', 'icon', 'icon_custom')])
+                                ->get(['id', 'logo', 'logo_internal', 'epg_channel_id']);
+
+                            foreach ($channels as $record) {
+                                $urls[] = $record->logo;
+                                $urls[] = $record->logo_internal;
+                                $urls[] = $record->epgChannel?->icon_custom;
+                                $urls[] = $record->epgChannel?->icon;
+                            }
                         }
 
                         $cleared = LogoCacheService::clearByUrls($urls);
@@ -764,11 +784,12 @@ class ChannelResource extends Resource implements CopilotResource
                 BulkAction::make('map')
                     ->label(__('Map EPG to selected'))
                     ->schema(EpgMapResource::getForm(showPlaylist: false, showEpg: true))
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         app('Illuminate\Contracts\Bus\Dispatcher')
                             ->dispatch(new MapPlaylistChannelsToEpg(
                                 epg: (int) $data['epg_id'],
-                                channels: $records->pluck('id')->toArray(),
+                                channels: PlaylistService::selectedRecordIds($recordsQuery),
                                 force: $data['override'],
                                 settings: $data['settings'] ?? [],
                             ));
@@ -788,35 +809,41 @@ class ChannelResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Map now')),
                 BulkAction::make('unmap')
                     ->label(__('Undo EPG Map'))
-                    ->action(function (Collection $records): void {
-                        // Clear the EPG mapping
-                        Channel::whereIn('id', $records->pluck('id'))
-                            ->update(['epg_channel_id' => null]);
-
-                        // Invalidate cached EPG XML for all playlists containing these channels
-                        // (regular, custom, and merged) so Xtream API clients receive updated
-                        // XMLTV data immediately instead of waiting for the cache TTL to expire
-                        $records->loadMissing(['playlist.mergedPlaylists', 'customPlaylists']);
-
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
                         $affectedPlaylists = collect();
-                        foreach ($records as $channel) {
-                            if ($channel->playlist) {
-                                $affectedPlaylists->push($channel->playlist);
-                                foreach ($channel->playlist->mergedPlaylists as $merged) {
-                                    $affectedPlaylists->push($merged);
+
+                        foreach (array_chunk(PlaylistService::selectedRecordIds($recordsQuery), 500) as $ids) {
+                            // Clear the EPG mapping
+                            Channel::whereKey($ids)->update(['epg_channel_id' => null]);
+
+                            // Invalidate cached EPG XML for all playlists containing these channels
+                            // (regular, custom, and merged) so Xtream API clients receive updated
+                            // XMLTV data immediately instead of waiting for the cache TTL to expire
+                            $channels = Channel::whereKey($ids)
+                                ->with(['playlist.mergedPlaylists', 'customPlaylists'])
+                                ->get(['id', 'playlist_id']);
+
+                            foreach ($channels as $channel) {
+                                if ($channel->playlist) {
+                                    $affectedPlaylists->push($channel->playlist);
+                                    foreach ($channel->playlist->mergedPlaylists as $merged) {
+                                        $affectedPlaylists->push($merged);
+                                    }
+                                }
+                                foreach ($channel->customPlaylists as $custom) {
+                                    $affectedPlaylists->push($custom);
                                 }
                             }
-                            foreach ($channel->customPlaylists as $custom) {
-                                $affectedPlaylists->push($custom);
-                            }
+
+                            $affectedPlaylists = $affectedPlaylists->unique(fn ($p) => $p->getTable().'-'.$p->id);
                         }
                         // clearPlaylistEpgCacheFile() returns false when there was nothing to
                         // clear; Collection::each() stops on the first false return, so the
                         // callback must not forward it or later playlists get silently skipped.
-                        $affectedPlaylists->unique(fn ($p) => $p->getTable().'-'.$p->id)
-                            ->each(function ($p) {
-                                EpgCacheService::clearPlaylistEpgCacheFile($p);
-                            });
+                        $affectedPlaylists->each(function ($p) {
+                            EpgCacheService::clearPlaylistEpgCacheFile($p);
+                        });
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -832,8 +859,9 @@ class ChannelResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Reset now')),
                 BulkAction::make('enable-epg-mapping')
                     ->label(__('Enable EPG mapping'))
-                    ->action(function (Collection $records, array $data): void {
-                        $records->each(fn ($channel) => $channel->update([
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::lazySelectedRecords($recordsQuery)->each(fn (Channel $channel) => $channel->update([
                             'epg_map_enabled' => true,
                         ]));
                     })->after(function () {
@@ -853,8 +881,9 @@ class ChannelResource extends Resource implements CopilotResource
                 BulkAction::make('disable-epg-mapping')
                     ->label(__('Disable EPG mapping'))
                     ->color('warning')
-                    ->action(function (Collection $records, array $data): void {
-                        $records->each(fn ($channel) => $channel->update([
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::lazySelectedRecords($recordsQuery)->each(fn (Channel $channel) => $channel->update([
                             'epg_map_enabled' => false,
                         ]));
                     })->after(function () {
@@ -881,9 +910,9 @@ class ChannelResource extends Resource implements CopilotResource
                             ->required()
                             ->helperText(__('Assign an AED profile to generate smart dummy EPG from channel titles.')),
                     ])
-                    ->action(function (Collection $records, array $data): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            $ids = $chunk->pluck('id')->all();
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
+                        foreach (array_chunk(PlaylistService::selectedRecordIds($recordsQuery), 100) as $ids) {
                             Channel::whereIn('id', $ids)->update(['aed_profile_id' => $data['aed_profile_id']]);
                             // A query update skips the Channel::updated cache clear.
                             EpgCacheService::clearForChannelIds($ids);
@@ -904,9 +933,9 @@ class ChannelResource extends Resource implements CopilotResource
                 BulkAction::make('remove-aed-profile')
                     ->label(__('Remove AED Profile'))
                     ->color('warning')
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            $ids = $chunk->pluck('id')->all();
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        foreach (array_chunk(PlaylistService::selectedRecordIds($recordsQuery), 100) as $ids) {
                             Channel::whereIn('id', $ids)->update(['aed_profile_id' => null]);
                             // A query update skips the Channel::updated cache clear.
                             EpgCacheService::clearForChannelIds($ids);
@@ -930,16 +959,15 @@ class ChannelResource extends Resource implements CopilotResource
                         TextInput::make('shift')
                             ->label(__('Timeshift value'))
                             ->helperText(__('Set the timeshift (in hours) for the selected channels. Use 0 to disable catch-up.'))
-                            ->type('number')
+                            ->integer()
                             ->rules(['integer', 'min:0'])
                             ->default(0)
                             ->required(),
                     ])
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         $value = (int) $data['shift'];
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->update(['shift' => $value]);
-                        }
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['shift' => $value]);
                     })->after(function (array $data) {
                         Notification::make()
                             ->success()
@@ -959,16 +987,15 @@ class ChannelResource extends Resource implements CopilotResource
                         TextInput::make('tvg_shift')
                             ->label(__('EPG Shift value'))
                             ->helperText(__('Shift the EPG time for the selected channels by this many hours. Use values like -2, -1, 0, 1, 2, etc. Use 0 to reset.'))
-                            ->type('number')
+                            ->numeric()
                             ->rules(['required', 'numeric'])
                             ->default(0)
                             ->required(),
                     ])
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         $value = (string) $data['tvg_shift'];
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->update(['tvg_shift' => $value]);
-                        }
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['tvg_shift' => $value]);
                     })->after(function (array $data) {
                         Notification::make()
                             ->success()
@@ -982,6 +1009,31 @@ class ChannelResource extends Resource implements CopilotResource
                     ->modalIcon('heroicon-o-clock')
                     ->modalDescription(__('Set the EPG time shift (tvg-shift) for the selected channels. This shifts the EPG program schedule by the specified number of hours.'))
                     ->modalSubmitActionLabel(__('Set EPG shift')),
+                BulkAction::make('set-tvg-id')
+                    ->label(__('Set TVG ID'))
+                    ->schema([
+                        TextInput::make('stream_id_custom')
+                            ->label(__('TVG ID'))
+                            ->helperText(__('Leave empty to clear the override and use the provider tvg-id again.'))
+                            ->maxLength(255),
+                    ])
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
+                        $value = trim((string) ($data['stream_id_custom'] ?? '')) ?: null;
+                        $updated = PlaylistService::updateSelectedRecords($recordsQuery, ['stream_id_custom' => $value]);
+
+                        Notification::make()
+                            ->success()
+                            ->title(__('TVG ID updated'))
+                            ->body(trans_choice(':count channel updated|:count channels updated', $updated, ['count' => $updated]))
+                            ->send();
+                    })
+                    ->deselectRecordsAfterCompletion()
+                    ->requiresConfirmation()
+                    ->icon('heroicon-o-identification')
+                    ->modalIcon('heroicon-o-identification')
+                    ->modalDescription(__('Set (or clear) the tvg-id override for the selected channels.'))
+                    ->modalSubmitActionLabel(__('Apply')),
             ]),
 
             // -- Find & Replace --
@@ -1059,7 +1111,8 @@ class ChannelResource extends Resource implements CopilotResource
                                 ->placeholder(__('Leave empty to remove')),
                         ];
                     })
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         app('Illuminate\Contracts\Bus\Dispatcher')
                             ->dispatch(new ChannelFindAndReplace(
                                 user_id: auth()->id(), // The ID of the user who owns the content
@@ -1067,7 +1120,7 @@ class ChannelResource extends Resource implements CopilotResource
                                 column: $data['column'] ?? 'title',
                                 find_replace: $data['find_replace'] ?? null,
                                 replace_with: $data['replace_with'] ?? '',
-                                channels: $records
+                                channel_ids: PlaylistService::selectedRecordIds($recordsQuery),
                             ));
                     })->after(function () {
                         Notification::make()
@@ -1097,12 +1150,13 @@ class ChannelResource extends Resource implements CopilotResource
                             ->required()
                             ->columnSpan(1),
                     ])
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         app('Illuminate\Contracts\Bus\Dispatcher')
                             ->dispatch(new ChannelFindAndReplaceReset(
                                 user_id: auth()->id(), // The ID of the user who owns the content
                                 column: $data['column'] ?? 'title',
-                                channels: $records
+                                channel_ids: PlaylistService::selectedRecordIds($recordsQuery),
                             ));
                     })->after(function () {
                         Notification::make()
@@ -1137,18 +1191,15 @@ class ChannelResource extends Resource implements CopilotResource
                             ->helperText(__('When off, only channels without a stream profile will be updated. When on, all selected channels will be overwritten (including clearing back to none).'))
                             ->default(false),
                     ])
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         $profileId = ! empty($data['stream_profile_id']) ? (int) $data['stream_profile_id'] : null;
                         $overwrite = (bool) ($data['overwrite_existing'] ?? false);
-                        $updated = 0;
-
-                        foreach ($records->chunk(100) as $chunk) {
-                            $query = Channel::whereIn('id', $chunk->pluck('id'));
-                            if (! $overwrite) {
-                                $query->whereNull('stream_profile_id');
-                            }
-                            $updated += $query->update(['stream_profile_id' => $profileId]);
-                        }
+                        $updated = PlaylistService::updateSelectedRecords(
+                            $recordsQuery,
+                            ['stream_profile_id' => $profileId],
+                            $overwrite ? null : fn (Builder $query) => $query->whereNull('stream_profile_id'),
+                        );
 
                         Notification::make()
                             ->success()
@@ -1162,12 +1213,37 @@ class ChannelResource extends Resource implements CopilotResource
                     ->modalIcon('heroicon-o-cog-6-tooth')
                     ->modalDescription(__('Assign (or clear) a stream profile for the selected channels.'))
                     ->modalSubmitActionLabel(__('Apply')),
+                BulkAction::make('set-tvg-type')
+                    ->label(__('Set TVG Type'))
+                    ->schema([
+                        TextInput::make('tvg_type')
+                            ->label(__('TVG Type'))
+                            ->datalist(self::TVG_TYPE_SUGGESTIONS)
+                            ->helperText(__('Leave empty to clear the override and use the provider type again.'))
+                            ->maxLength(255),
+                    ])
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
+                        $value = trim((string) ($data['tvg_type'] ?? '')) ?: null;
+                        $updated = PlaylistService::updateSelectedRecords($recordsQuery, ['tvg_type' => $value]);
+
+                        Notification::make()
+                            ->success()
+                            ->title(__('TVG Type updated'))
+                            ->body(trans_choice(':count channel updated|:count channels updated', $updated, ['count' => $updated]))
+                            ->send();
+                    })
+                    ->deselectRecordsAfterCompletion()
+                    ->requiresConfirmation()
+                    ->icon('heroicon-o-tag')
+                    ->modalIcon('heroicon-o-tag')
+                    ->modalDescription(__('Set (or clear) the stream type for the selected channels. It is sent as the Xtream API stream_type, and as tvg-type in M3U playlists with "Enable TVG Type Output" turned on.'))
+                    ->modalSubmitActionLabel(__('Apply')),
                 BulkAction::make('enable-merge')
                     ->label(__('Enable Merge'))
-                    ->action(function (Collection $records, array $data): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->notAioManaged()->update(['can_merge' => true]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['can_merge' => true], fn (Builder $query) => $query->notAioManaged());
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1185,8 +1261,9 @@ class ChannelResource extends Resource implements CopilotResource
                 BulkAction::make('disable-merge')
                     ->label(__('Disable Merge'))
                     ->color('warning')
-                    ->action(function (Collection $records, array $data): void {
-                        $records->each(fn ($channel) => $channel->update([
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::lazySelectedRecords($recordsQuery)->each(fn (Channel $channel) => $channel->update([
                             'can_merge' => false,
                         ]));
                     })->after(function () {
@@ -1305,10 +1382,9 @@ class ChannelResource extends Resource implements CopilotResource
             BulkModalActionGroup::section('Probing', [
                 BulkAction::make('enable-probing')
                     ->label(__('Enable Probing'))
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->notAioManaged()->update(['probe_enabled' => true]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['probe_enabled' => true], fn (Builder $query) => $query->notAioManaged());
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1325,10 +1401,9 @@ class ChannelResource extends Resource implements CopilotResource
                 BulkAction::make('disable-probing')
                     ->label(__('Disable Probing'))
                     ->color('warning')
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->update(['probe_enabled' => false]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['probe_enabled' => false]);
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1344,9 +1419,10 @@ class ChannelResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Disable now')),
                 BulkAction::make('probe-streams')
                     ->label(__('Probe Streams'))
-                    ->action(function (Collection $records): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
                         dispatch(new ProbeChannelStreams(
-                            channelIds: $records->pluck('id')->all(),
+                            channelIds: PlaylistService::selectedRecordIds($recordsQuery),
                         ));
                     })->after(function () {
                         Notification::make()
@@ -1367,10 +1443,9 @@ class ChannelResource extends Resource implements CopilotResource
             BulkModalActionGroup::section('Enable / Disable', [
                 BulkAction::make('enable')
                     ->label(__('Enable selected'))
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->update(['enabled' => true]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['enabled' => true]);
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1388,10 +1463,9 @@ class ChannelResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Yes, enable now')),
                 BulkAction::make('disable')
                     ->label(__('Disable selected'))
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->update(['enabled' => false]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['enabled' => false]);
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1455,6 +1529,10 @@ class ChannelResource extends Resource implements CopilotResource
                             ->label(__('Group')),
                         IconEntry::make('catchup')
                             ->label(__('Catchup'))
+                            ->state(fn (?Channel $record): bool => (bool) $record?->supportsCatchup())
+                            ->tooltip(fn (?Channel $record): ?string => ($linkedChannel = $record?->linkedCatchupChannel())
+                                ? __('Catchup from :channel', ['channel' => self::catchupChannelLabel($linkedChannel)])
+                                : null)
                             ->boolean()
                             ->trueColor('success')
                             ->falseColor('danger'),
@@ -1784,7 +1862,7 @@ class ChannelResource extends Resource implements CopilotResource
                         )
                         ->columnSpan(1)
                         ->helperText(__('Gracenote station ID'))
-                        ->type('number')
+                        ->numeric()
                         ->rules(['numeric', 'min:0']),
                     TextInput::make('channel')
                         ->label(__('Channel No.'))
@@ -1793,7 +1871,8 @@ class ChannelResource extends Resource implements CopilotResource
                         ->columnSpan(1)
                         ->rules(['nullable', 'regex:'.ChannelNumber::PATTERN])
                         ->validationMessages(['regex' => __('Use a whole number, or a sub-channel like 5.1.')])
-                        ->formatStateUsing(fn ($state, ?Channel $record): int|string|null => ChannelNumber::format($state, $record?->channel_minor))
+                        // Free-text field (accepts "5.1"), so hand Filament a string, not the integer major number.
+                        ->formatStateUsing(fn ($state, ?Channel $record): ?string => ($formatted = ChannelNumber::format($state, $record?->channel_minor)) === null ? null : (string) $formatted)
                         ->dehydrateStateUsing(fn ($state): ?int => ChannelNumber::parse($state)[0]),
                     // The sub-channel part of the number above ("5.1" => 1), saved alongside it.
                     Hidden::make('channel_minor')
@@ -1805,7 +1884,7 @@ class ChannelResource extends Resource implements CopilotResource
                             'heroicon-m-question-mark-circle',
                             tooltip: __('Time-shift is features that enable you to access content that has already been broadcast or is currently being broadcast, but at a different time than the original schedule. Time-shift allows you to pause, rewind, or fast-forward live TV, giving you more control over your viewing experience. Your provider must support this feature for it to work.')
                         )
-                        ->type('number')
+                        ->integer()
                         ->placeholder(0)
                         ->columnSpan(1)
                         ->rules(['numeric', 'min:0']),
@@ -1842,6 +1921,9 @@ class ChannelResource extends Resource implements CopilotResource
                     TextInput::make('tvg_type')
                         ->label(__('TVG Type'))
                         ->hint(__('tvg-type'))
+                        ->placeholder(fn ($record): ?string => $record instanceof Channel ? $record->stream_type : null)
+                        ->datalist(self::TVG_TYPE_SUGGESTIONS)
+                        ->helperText(__('Sent as the Xtream API stream_type (live, created_live or radio_streams for live channels), and as tvg-type in M3U playlists with "Enable TVG Type Output" turned on. Leave empty to use the provider type.'))
                         ->hintIcon(
                             'heroicon-m-question-mark-circle',
                             tooltip: __('Typically used to specify stream type, e.g.: "live", "movies", "tvshows", etc.'),
@@ -1924,6 +2006,30 @@ class ChannelResource extends Resource implements CopilotResource
                         ->prefixIcon('heroicon-m-globe-alt')
                         ->url()
                         ->hidden(fn (Get $get) => ! ($get('is_custom') && $get('catchup'))),
+                    Select::make('catchup_channel_id')
+                        ->label(__('Catchup Channel'))
+                        ->hintIcon(
+                            'heroicon-m-question-mark-circle',
+                            tooltip: __('Serve catchup for this channel from another channel that supports it. Live playback still uses this channel\'s own stream.')
+                        )
+                        ->helperText(__('Optional. Takes priority over the Catchup Source and catchup failovers.'))
+                        ->placeholder(__('Search for a channel with catchup'))
+                        ->searchable()
+                        ->nullable()
+                        ->columnSpan(2)
+                        ->getSearchResultsUsing(fn (string $search, ?Channel $record): array => self::catchupChannelOptions($search, $record))
+                        ->getOptionLabelUsing(fn ($value, ?Channel $record): ?string => self::catchupChannelOptionLabel($value, $record))
+                        ->rule(fn (?Channel $record) => function (string $attribute, mixed $value, Closure $fail) use ($record): void {
+                            // An unchanged link isn't re-checked, so a linked channel that later loses
+                            // catchup doesn't block saving unrelated fields (playback ignores it anyway)
+                            if (! $value || (int) $value === $record?->catchup_channel_id) {
+                                return;
+                            }
+
+                            if (! self::catchupChannelCandidates($record)->whereKey($value)->exists()) {
+                                $fail(__('Choose one of your live channels that supports catchup.'));
+                            }
+                        }),
                     TextInput::make('proxy_url')
                         ->extraInputAttributes(['class' => 'privacy-sensitive'])
                         ->label(__('Proxy URL'))
@@ -2054,7 +2160,7 @@ class ChannelResource extends Resource implements CopilotResource
                         )
                         ->columnSpan(1)
                         ->placeholder(__('0'))
-                        ->type('number')
+                        ->numeric()
                         ->helperText(__('Indicates the shift of the program schedule, use the values -2,-1,0,1,2,.. and so on.'))
                         ->rules(['nullable', 'numeric']),
                     Select::make('aed_profile_id')
@@ -2150,6 +2256,75 @@ class ChannelResource extends Resource implements CopilotResource
                         ->defaultItems(0),
                 ]),
         ];
+    }
+
+    /**
+     * Channels the given channel may borrow catchup from (#1661): the user's own live
+     * channels with catchup of their own, other than itself. Matches
+     * Channel::linkedCatchupChannel(): a candidate's own link is irrelevant, since
+     * links aren't followed further.
+     */
+    private static function catchupChannelCandidates(?Channel $record): Builder
+    {
+        return Channel::query()
+            ->where('channels.user_id', $record?->user_id ?? auth()->id())
+            ->where('channels.is_vod', false)
+            ->whereNotNull('channels.catchup')
+            ->whereNotIn('channels.catchup', ['', '0'])
+            ->when($record?->id, fn (Builder $query, int $id) => $query->whereKeyNot($id));
+    }
+
+    /**
+     * Search results for the Catchup Channel select, labeled `Title [Playlist]`.
+     *
+     * @return array<int, string>
+     */
+    private static function catchupChannelOptions(string $search, ?Channel $record): array
+    {
+        $searchLower = '%'.mb_strtolower($search).'%';
+
+        return self::catchupChannelCandidates($record)
+            ->with(['playlist', 'customPlaylist'])
+            ->where(function (Builder $query) use ($searchLower): void {
+                $query->whereRaw('LOWER(title) LIKE ?', [$searchLower])
+                    ->orWhereRaw('LOWER(title_custom) LIKE ?', [$searchLower])
+                    ->orWhereRaw('LOWER(name) LIKE ?', [$searchLower])
+                    ->orWhereRaw('LOWER(name_custom) LIKE ?', [$searchLower]);
+            })
+            ->limit(50)
+            ->get()
+            ->mapWithKeys(fn (Channel $channel): array => [$channel->id => self::catchupChannelLabel($channel)])
+            ->all();
+    }
+
+    /**
+     * Label for the Catchup Channel field's current value. Scoped to the owner only (not
+     * the candidate filter), so a link that has since become unusable still shows its
+     * label rather than a blank field, while another user's channel never resolves.
+     */
+    public static function catchupChannelOptionLabel(mixed $value, ?Channel $record): ?string
+    {
+        if (! $value) {
+            return null;
+        }
+
+        return self::catchupChannelLabel(
+            Channel::with(['playlist', 'customPlaylist'])
+                ->where('user_id', $record?->user_id ?? auth()->id())
+                ->find($value)
+        );
+    }
+
+    private static function catchupChannelLabel(?Channel $channel): ?string
+    {
+        if (! $channel) {
+            return null;
+        }
+
+        $displayTitle = $channel->title_custom ?: $channel->title;
+        $playlistName = $channel->getEffectivePlaylist()?->name ?? __('Unknown');
+
+        return "{$displayTitle} [{$playlistName}]";
     }
 
     private static function resolveScrubberStatus(?Channel $record): string

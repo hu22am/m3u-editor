@@ -15,6 +15,7 @@ use App\Models\Series;
 use App\Services\LocalMediaService;
 use App\Services\MediaServerService;
 use App\Services\TmdbService;
+use App\Support\ReleaseDate;
 use App\Support\TmdbEnrichment;
 use Carbon\Carbon;
 use Exception;
@@ -42,9 +43,9 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
     public int $tries = 1;
 
     /**
-     * Timeout in seconds (30 minutes for large libraries).
+     * Timeout in seconds, from MEDIA_SERVER_SYNC_TIMEOUT (set in the constructor).
      */
-    public int $timeout = 1800;
+    public int $timeout = 7200;
 
     /**
      * Sync statistics.
@@ -70,9 +71,24 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
     protected string $batchNo;
 
     /**
-     * The number of seconds after which the job's unique lock will be released.
+     * Set once the integration or its playlist is found deleted mid-sync.
      */
-    public int $uniqueFor = 1800;
+    protected bool $syncTargetDeleted = false;
+
+    /**
+     * The number of seconds after which the job's unique lock will be released.
+     * Matches the job timeout (set in the constructor).
+     */
+    public int $uniqueFor = 7200;
+
+    /**
+     * Movies and series that failed to sync this run. Their existing records
+     * keep the previous batch number, so stale cleanup is skipped for that
+     * content type rather than deleting items that are still on the server.
+     */
+    protected int $failedMovies = 0;
+
+    protected int $failedSeries = 0;
 
     /**
      * Create a new job instance.
@@ -81,6 +97,8 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
         public int $integrationId,
     ) {
         $this->batchNo = Str::orderedUuid()->toString();
+        $this->timeout = (int) config('dev.media_server_sync_timeout', 7200);
+        $this->uniqueFor = $this->timeout;
     }
 
     /**
@@ -175,12 +193,22 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
             // Sync movies (as VOD channels)
             if ($integration->import_movies) {
                 $this->syncMovies($integration, $playlist, $service);
+                if ($this->syncTargetDeleted) {
+                    $this->logSyncTargetDeleted($integration);
+
+                    return;
+                }
                 $integration->update(['progress' => 50]);
             }
 
             // Sync series and episodes
             if ($integration->import_series) {
                 $this->syncSeries($integration, $playlist, $service);
+                if ($this->syncTargetDeleted) {
+                    $this->logSyncTargetDeleted($integration);
+
+                    return;
+                }
             }
 
             // Remove stale records no longer present on the media server
@@ -237,6 +265,12 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
             $this->dispatchMetadataLookup($integration, $playlist);
 
         } catch (\Throwable $e) {
+            if (isset($playlist) && $this->syncTargetWasDeleted($playlist)) {
+                $this->logSyncTargetDeleted($integration);
+
+                return;
+            }
+
             $this->stats['errors'][] = $e->getMessage();
 
             // Update integration with error
@@ -268,6 +302,29 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
                 'trace' => $e->getTraceAsString(),
             ]);
         }
+    }
+
+    /**
+     * Whether the integration or its playlist was deleted while this sync was
+     * running. Deleting an integration also deletes its playlist, so without
+     * this check every remaining item fails a foreign key insert.
+     */
+    protected function syncTargetWasDeleted(Playlist $playlist): bool
+    {
+        if (! $this->syncTargetDeleted) {
+            $this->syncTargetDeleted = ! Playlist::query()->whereKey($playlist->id)->exists()
+                || ! MediaServerIntegration::query()->whereKey($this->integrationId)->exists();
+        }
+
+        return $this->syncTargetDeleted;
+    }
+
+    protected function logSyncTargetDeleted(MediaServerIntegration $integration): void
+    {
+        Log::info('SyncMediaServer: Integration or playlist deleted during sync, stopping', [
+            'integration_id' => $integration->id,
+            'name' => $integration->name,
+        ]);
     }
 
     /**
@@ -317,6 +374,10 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
         ]);
 
         foreach ($movies as $index => $movie) {
+            if ($this->syncTargetWasDeleted($playlist)) {
+                return;
+            }
+
             try {
                 $this->syncMovie($integration, $playlist, $service, $movie);
                 $this->stats['movies_synced']++;
@@ -326,6 +387,7 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
                 $syncFraction = $totalMovies > 0 ? ($index + 1) / $totalMovies : 1;
                 $integration->update(['movie_progress' => 40 + (int) ($syncFraction * 60)]);
             } catch (Exception $e) {
+                $this->failedMovies++;
                 $this->stats['errors'][] = "Movie '{$movie['Name']}': {$e->getMessage()}";
                 Log::warning('SyncMediaServer: Failed to sync movie', [
                     'movie' => $movie['Name'] ?? 'Unknown',
@@ -471,7 +533,7 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
             'o_name' => $movie['OriginalTitle'] ?? $movie['Name'],
             'cover_big' => $imageUrl,
             'movie_image' => $imageUrl,
-            'release_date' => $movie['PremiereDate'] ?? null,
+            'release_date' => ReleaseDate::normalize($movie['PremiereDate'] ?? null),
             'plot' => $movie['Overview'] ?? '',
             'description' => $movie['Overview'] ?? '',
             'director' => implode(', ', $directors),
@@ -669,6 +731,10 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
         ]);
 
         foreach ($seriesList as $index => $seriesData) {
+            if ($this->syncTargetWasDeleted($playlist)) {
+                return;
+            }
+
             // Optimistic progress update BEFORE processing — syncOneSeries() involves
             // multiple slow WebDAV requests, so advance the bar at start, not end.
             $syncFraction = $totalSeries > 0 ? $index / $totalSeries : 0;
@@ -678,6 +744,7 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
                 $this->syncOneSeries($integration, $playlist, $service, $seriesData);
                 $this->stats['series_synced']++;
             } catch (Exception $e) {
+                $this->failedSeries++;
                 $this->stats['errors'][] = "Series '{$seriesData['Name']}': {$e->getMessage()}";
                 Log::warning('SyncMediaServer: Failed to sync series', [
                     'series' => $seriesData['Name'] ?? 'Unknown',
@@ -814,7 +881,7 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
             'cover' => ($isNewSeries || ! empty($syncCover)) ? $syncCover : $series->cover,
             'plot' => ($isNewSeries || ! empty($syncPlot)) ? $syncPlot : $series->plot,
             'genre' => $hasTmdbGenre ? $series->genre : implode(', ', $genres),
-            'release_date' => $seriesData['PremiereDate'] ?? $seriesData['ProductionYear'] ?? null,
+            'release_date' => ReleaseDate::normalize($seriesData['PremiereDate'] ?? null) ?? $seriesData['ProductionYear'] ?? null,
             'cast' => ($isNewSeries || ! empty($syncCast)) ? $syncCast : $series->cast,
             'director' => ($isNewSeries || ! empty($syncDirector)) ? $syncDirector : $series->director,
             'rating' => $communityRating,
@@ -920,50 +987,57 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
 
         // Extract external IDs
         $providerIds = $episodeData['ProviderIds'] ?? [];
-        $tmdbId = $providerIds['Tmdb'] ?? null;
+        $tmdbId = (int) ($providerIds['Tmdb'] ?? 0) ?: null;
         $tvdbId = $providerIds['Tvdb'] ?? null;
         $imdbId = $providerIds['Imdb'] ?? null;
 
         // Extract rating
         $rating = $episodeData['CommunityRating'] ?? null;
 
-        Episode::updateOrCreate(
-            [
-                'playlist_id' => $playlist->id,
-                'series_id' => $series->id,
-                'source_episode_id' => crc32("media-server-{$integration->id}-{$episodeId}"),
-            ],
-            [
-                'title' => $episodeData['Name'] ?? 'Episode '.($episodeData['IndexNumber'] ?? '?'),
-                'user_id' => $playlist->user_id,
-                'series_id' => $series->id,
-                'season_id' => $season->id,
-                'episode_num' => $episodeData['IndexNumber'] ?? null,
+        // Unix timestamp string, the same format Xtream providers send
+        $addedAt = $this->parseDateCreated($episodeData['DateCreated'] ?? null);
+
+        $episode = Episode::firstOrNew([
+            'playlist_id' => $playlist->id,
+            'series_id' => $series->id,
+            'source_episode_id' => crc32("media-server-{$integration->id}-{$episodeId}"),
+        ]);
+
+        $episode->fill(TmdbEnrichment::preserveEpisodeOnMediaServerSync($episode, [
+            'title' => $episodeData['Name'] ?? 'Episode '.($episodeData['IndexNumber'] ?? '?'),
+            'user_id' => $playlist->user_id,
+            'series_id' => $series->id,
+            'season_id' => $season->id,
+            'episode_num' => $episodeData['IndexNumber'] ?? null,
+            'season' => $season->season_number,
+            'url' => $streamUrl,
+            'container_extension' => $container,
+            'import_batch_no' => $this->batchNo,
+            'enabled' => true,
+            'plot' => $episodeData['Overview'] ?? null,
+            'cover' => $imageUrl,
+            // Never wipe a known date when the server stops sending one
+            ...($addedAt ? ['added' => (string) $addedAt->timestamp] : []),
+            'info' => [
+                'media_server_id' => $episodeId,
+                'media_server_type' => $integration->type,
+                'duration_secs' => $runtimeSeconds ?: null,
+                'duration' => $runtimeSeconds > 0 ? gmdate('H:i:s', $runtimeSeconds) : null,
+                'movie_image' => $imageUrl,
+                'cover_big' => $imageUrl,
+                'release_date' => ReleaseDate::normalize($episodeData['PremiereDate'] ?? null),
+                'rating' => $rating,
+                'bitrate' => $bitrate,
                 'season' => $season->season_number,
-                'url' => $streamUrl,
-                'container_extension' => $container,
-                'import_batch_no' => $this->batchNo,
-                'enabled' => true,
-                'plot' => $episodeData['Overview'] ?? null,
-                'cover' => $imageUrl,
-                'info' => [
-                    'media_server_id' => $episodeId,
-                    'media_server_type' => $integration->type,
-                    'duration_secs' => $runtimeSeconds ?: null,
-                    'duration' => $runtimeSeconds > 0 ? gmdate('H:i:s', $runtimeSeconds) : null,
-                    'movie_image' => $imageUrl,
-                    'cover_big' => $imageUrl,
-                    'release_date' => $episodeData['PremiereDate'] ?? null,
-                    'rating' => $rating,
-                    'bitrate' => $bitrate,
-                    'season' => $season->season_number,
-                    'tmdb_id' => $tmdbId,
-                    'tvdb_id' => $tvdbId,
-                    'imdb_id' => $imdbId,
-                    'official_rating' => $episodeData['OfficialRating'] ?? null,
-                ],
-            ]
-        );
+                // The server's id lives in info only: a null tmdb_id column is what tells
+                // FetchTmdbIds an episode still needs its TMDB lookup. Once TMDB has
+                // matched the episode, its id wins over the server's.
+                'tmdb_id' => $episode->tmdb_id ?? $tmdbId,
+                'tvdb_id' => $tvdbId,
+                'imdb_id' => $imdbId,
+                'official_rating' => $episodeData['OfficialRating'] ?? null,
+            ],
+        ]))->save();
     }
 
     /**
@@ -992,6 +1066,22 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
     }
 
     /**
+     * Log when stale cleanup is skipped because some items failed to sync.
+     */
+    protected function logSkippedCleanup(MediaServerIntegration $integration): void
+    {
+        if ($this->failedMovies === 0 && $this->failedSeries === 0) {
+            return;
+        }
+
+        Log::warning('SyncMediaServer: Skipping stale cleanup for content that failed to sync', [
+            'integration_id' => $integration->id,
+            'failed_movies' => $this->failedMovies,
+            'failed_series' => $this->failedSeries,
+        ]);
+    }
+
+    /**
      * Remove stale records that were not touched during this sync.
      *
      * Any record with an import_batch_no different from the current batch
@@ -1001,8 +1091,10 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
         MediaServerIntegration $integration,
         Playlist $playlist
     ): void {
+        $this->logSkippedCleanup($integration);
+
         // Remove stale episodes (must be deleted before seasons/series to avoid FK issues)
-        if ($integration->import_series) {
+        if ($integration->import_series && $this->failedSeries === 0) {
             $staleEpisodes = Episode::where('playlist_id', $playlist->id)
                 ->where('is_custom', false)
                 ->where('import_batch_no', '!=', $this->batchNo);
@@ -1032,7 +1124,7 @@ class SyncMediaServer implements ShouldBeUnique, ShouldQueue
         }
 
         // Remove stale channels (movies)
-        if ($integration->import_movies) {
+        if ($integration->import_movies && $this->failedMovies === 0) {
             $staleChannels = Channel::where('playlist_id', $playlist->id)
                 ->where('is_custom', false)
                 ->where('import_batch_no', '!=', $this->batchNo);

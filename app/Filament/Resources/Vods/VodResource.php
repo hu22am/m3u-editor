@@ -241,7 +241,7 @@ class VodResource extends Resource implements CopilotResource
                 ->label(__('Merge Enabled'))
                 ->disabled(fn (Channel $record): bool => (bool) $record->aio_integration_id)
                 ->tooltip(fn (Channel $record): ?string => $record->aio_integration_id ? __('AIOStreams-added VODs use their own internal failover mechanism and cannot be merged.') : null)
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             TextColumn::make('failovers_count')
                 ->label(__('Failovers'))
@@ -260,7 +260,7 @@ class VodResource extends Resource implements CopilotResource
                 ->label(__('Probe Enabled'))
                 ->disabled(fn (Channel $record): bool => (bool) $record->aio_integration_id)
                 ->tooltip(fn (Channel $record): ?string => $record->aio_integration_id ? __('AIOStreams-added VODs cannot be probed.') : null)
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             ProbeStatusColumn::make(),
             IconColumn::make('is_proxy_enabled')
@@ -311,7 +311,7 @@ class VodResource extends Resource implements CopilotResource
                         ->orderBy('stream_id_custom', $direction)
                         ->orderBy('stream_id', $direction);
                 })
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('title_custom')
                 ->label(__('Title'))
                 ->rules(['min:0', 'max:255'])
@@ -322,7 +322,7 @@ class VodResource extends Resource implements CopilotResource
                         ->orderBy('title_custom', $direction)
                         ->orderBy('title', $direction);
                 })
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('name_custom')
                 ->label(__('Name'))
                 ->rules(['min:0', 'max:255'])
@@ -349,13 +349,13 @@ class VodResource extends Resource implements CopilotResource
                 ->type('url')
                 ->placeholder(fn ($record) => $record->url)
                 ->searchable()
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextInputColumn::make('shift')
                 ->label(__('Time Shift'))
                 ->rules(['numeric', 'min:0'])
                 ->type('number')
                 ->placeholder(__('Time Shift'))
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             TextColumn::make('group')
                 ->hidden(fn () => ! $showGroup)
@@ -382,7 +382,7 @@ class VodResource extends Resource implements CopilotResource
                 ->label(__('EPG Shift'))
                 ->rules(['numeric'])
                 ->placeholder(__('EPG Shift'))
-                ->toggleable()
+                ->toggleable(isToggledHiddenByDefault: true)
                 ->sortable(),
             SelectColumn::make('logo_type')
                 ->label(__('Preferred Icon'))
@@ -391,7 +391,7 @@ class VodResource extends Resource implements CopilotResource
                     'epg' => 'EPG',
                 ])
                 ->sortable()
-                ->toggleable(),
+                ->toggleable(isToggledHiddenByDefault: true),
             TextColumn::make('lang')
                 ->searchable()
                 ->toggleable(isToggledHiddenByDefault: true)
@@ -558,8 +558,9 @@ class VodResource extends Resource implements CopilotResource
             ->modalHeading(__('Cache selected VODs?'))
             ->modalDescription(__('Queue background downloads of every selected VOD to local storage, or add them to Radarr if Radarr is set up for caching. VODs that are already cached, queued, or have no cacheable source URL are skipped.'))
             ->modalSubmitActionLabel(__('Cache now'))
-            ->action(function (Collection $records): void {
-                QueueCachedContentDownloads::dispatch('vod', $records->modelKeys(), auth()->id());
+            ->fetchSelectedRecords(false)
+            ->action(function (Builder $recordsQuery): void {
+                QueueCachedContentDownloads::dispatch('vod', PlaylistService::selectedRecordIds($recordsQuery), auth()->id());
             })->after(function () {
                 Notification::make()
                     ->success()
@@ -654,6 +655,7 @@ class VodResource extends Resource implements CopilotResource
                                         TextInput::make('search_query')
                                             ->label(__('Search Query'))
                                             ->placeholder(__('Enter movie name...'))
+                                            ->helperText(__('Search by title, or enter a TMDB ID or themoviedb.org link.'))
                                             ->required()
                                             ->columnSpan(2),
                                         TextInput::make('search_year')
@@ -855,15 +857,14 @@ class VodResource extends Resource implements CopilotResource
                             ->searchable()
                             ->disabled(fn (Get $get) => $get('playlist') === null),
                     ])
-                    ->action(function (Collection $records, array $data): void {
-                        $filtered = $records->where('playlist_id', $data['playlist']);
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         $group = Group::findOrFail($data['group']);
-                        foreach ($filtered as $record) {
-                            $record->update([
+                        PlaylistService::lazySelectedRecords($recordsQuery, fn (Builder $query) => $query->where('playlist_id', $data['playlist']))
+                            ->each(fn (Channel $channel) => $channel->update([
                                 'group' => $group->name,
                                 'group_id' => $group->id,
-                            ]);
-                        }
+                            ]));
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -888,9 +889,11 @@ class VodResource extends Resource implements CopilotResource
                                 ->default(1)
                                 ->required(),
                         ])
-                        ->action(function (Collection $records, array $data): void {
+                        ->fetchSelectedRecords(false)
+                        ->action(function (Builder $recordsQuery, array $data): void {
                             $start = (int) $data['start'];
-                            SortFacade::bulkRecountChannels($records, $start);
+                            $channels = Channel::whereKey(PlaylistService::selectedRecordIds($recordsQuery))->get(['id', 'sort']);
+                            SortFacade::bulkRecountChannels($channels, $start);
                         })
                         ->after(function ($livewire) {
                             Notification::make()
@@ -920,8 +923,9 @@ class VodResource extends Resource implements CopilotResource
                             ->searchable(),
 
                     ])
-                    ->action(function (Collection $records, array $data): void {
-                        Channel::whereIn('id', $records->pluck('id')->toArray())
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
+                        Channel::whereKey(PlaylistService::selectedRecordIds($recordsQuery))
                             ->update([
                                 'logo_type' => $data['logo_type'],
                             ]);
@@ -951,8 +955,9 @@ class VodResource extends Resource implements CopilotResource
                                 AssetPickerAction::browse('logo'),
                             ]),
                     ])
-                    ->action(function (Collection $records, array $data): void {
-                        Channel::whereIn('id', $records->pluck('id')->toArray())
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
+                        Channel::whereKey(PlaylistService::selectedRecordIds($recordsQuery))
                             ->update([
                                 'logo' => empty($data['logo']) ? null : $data['logo'],
                             ]);
@@ -971,16 +976,23 @@ class VodResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Apply URL')),
                 BulkAction::make('refresh_logo_cache')
                     ->label(__('Refresh logo cache (selected)'))
-                    ->action(function (Collection $records): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
                         $urls = [];
 
-                        foreach ($records as $record) {
-                            $urls[] = $record->logo;
-                            $urls[] = $record->logo_internal;
-                            $urls[] = $record->epgChannel?->icon_custom;
-                            $urls[] = $record->epgChannel?->icon;
-                            $urls[] = $record->info['movie_image'] ?? null;
-                            $urls[] = $record->info['cover_big'] ?? null;
+                        foreach (array_chunk(PlaylistService::selectedRecordIds($recordsQuery), 500) as $ids) {
+                            $channels = Channel::whereKey($ids)
+                                ->with(['epgChannel' => fn ($query) => $query->select('id', 'icon', 'icon_custom')])
+                                ->get(['id', 'logo', 'logo_internal', 'epg_channel_id', 'info']);
+
+                            foreach ($channels as $record) {
+                                $urls[] = $record->logo;
+                                $urls[] = $record->logo_internal;
+                                $urls[] = $record->epgChannel?->icon_custom;
+                                $urls[] = $record->epgChannel?->icon;
+                                $urls[] = $record->info['movie_image'] ?? null;
+                                $urls[] = $record->info['cover_big'] ?? null;
+                            }
                         }
 
                         $cleared = LogoCacheService::clearByUrls($urls);
@@ -1010,17 +1022,17 @@ class VodResource extends Resource implements CopilotResource
                             ->helperText(__('Overwrite existing metadata? If disabled, it will only fetch and process metadata if it does not already exist.'))
                             ->default(false),
                     ])
-                    ->action(function ($records, $data) {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data) {
                         $count = 0;
-                        foreach ($records as $record) {
-                            if ($record->is_vod) {
-                                $count++;
-                                app('Illuminate\Contracts\Bus\Dispatcher')
-                                    ->dispatch(new ProcessVodChannels(
-                                        channel: $record,
-                                        force: $data['overwrite_existing'] ?? false
-                                    ));
-                            }
+                        $vodChannels = PlaylistService::lazySelectedRecords($recordsQuery, fn (Builder $query) => $query->where('is_vod', true));
+                        foreach ($vodChannels as $record) {
+                            $count++;
+                            app('Illuminate\Contracts\Bus\Dispatcher')
+                                ->dispatch(new ProcessVodChannels(
+                                    channel: $record,
+                                    force: $data['overwrite_existing'] ?? false
+                                ));
                         }
 
                         Notification::make()
@@ -1045,7 +1057,8 @@ class VodResource extends Resource implements CopilotResource
                             ->helperText(__('Overwrite existing TMDB metadata? If disabled, only items missing metadata are fetched.'))
                             ->default(false),
                     ])
-                    ->action(function ($records, $data) {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data) {
                         $settings = app(GeneralSettings::class);
                         if (empty($settings->tmdb_api_key)) {
                             Notification::make()
@@ -1058,7 +1071,7 @@ class VodResource extends Resource implements CopilotResource
                             return;
                         }
 
-                        $vodIds = $records->pluck('id')->toArray();
+                        $vodIds = PlaylistService::selectedRecordIds($recordsQuery);
 
                         app('Illuminate\Contracts\Bus\Dispatcher')
                             ->dispatch(new FetchTmdbIds(
@@ -1082,8 +1095,9 @@ class VodResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Yes, fetch metadata now')),
                 BulkAction::make('sync')
                     ->label(__('Sync VOD .strm files'))
-                    ->action(function ($records) {
-                        $channelIds = collect($records)->pluck('id')->filter()->unique()->values()->all();
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery) {
+                        $channelIds = PlaylistService::selectedRecordIds($recordsQuery);
                         if (empty($channelIds)) {
                             return;
                         }
@@ -1184,7 +1198,8 @@ class VodResource extends Resource implements CopilotResource
                                 ->placeholder(__('Leave empty to remove')),
                         ];
                     })
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         app('Illuminate\Contracts\Bus\Dispatcher')
                             ->dispatch(new ChannelFindAndReplace(
                                 user_id: auth()->id(), // The ID of the user who owns the content
@@ -1192,7 +1207,7 @@ class VodResource extends Resource implements CopilotResource
                                 column: $data['column'] ?? 'title',
                                 find_replace: $data['find_replace'] ?? null,
                                 replace_with: $data['replace_with'] ?? '',
-                                channels: $records
+                                channel_ids: PlaylistService::selectedRecordIds($recordsQuery),
                             ));
                     })->after(function () {
                         Notification::make()
@@ -1222,12 +1237,13 @@ class VodResource extends Resource implements CopilotResource
                             ->required()
                             ->columnSpan(1),
                     ])
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         app('Illuminate\Contracts\Bus\Dispatcher')
                             ->dispatch(new ChannelFindAndReplaceReset(
                                 user_id: auth()->id(), // The ID of the user who owns the content
                                 column: $data['column'] ?? 'title',
-                                channels: $records
+                                channel_ids: PlaylistService::selectedRecordIds($recordsQuery),
                             ));
                     })->after(function () {
                         Notification::make()
@@ -1262,18 +1278,15 @@ class VodResource extends Resource implements CopilotResource
                             ->helperText(__('When off, only channels without a stream profile will be updated. When on, all selected channels will be overwritten (including clearing back to none).'))
                             ->default(false),
                     ])
-                    ->action(function (Collection $records, array $data): void {
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery, array $data): void {
                         $profileId = ! empty($data['stream_profile_id']) ? (int) $data['stream_profile_id'] : null;
                         $overwrite = (bool) ($data['overwrite_existing'] ?? false);
-                        $updated = 0;
-
-                        foreach ($records->chunk(100) as $chunk) {
-                            $query = Channel::whereIn('id', $chunk->pluck('id'));
-                            if (! $overwrite) {
-                                $query->whereNull('stream_profile_id');
-                            }
-                            $updated += $query->update(['stream_profile_id' => $profileId]);
-                        }
+                        $updated = PlaylistService::updateSelectedRecords(
+                            $recordsQuery,
+                            ['stream_profile_id' => $profileId],
+                            $overwrite ? null : fn (Builder $query) => $query->whereNull('stream_profile_id'),
+                        );
 
                         Notification::make()
                             ->success()
@@ -1289,10 +1302,9 @@ class VodResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Apply')),
                 BulkAction::make('enable-merge')
                     ->label(__('Enable Merge'))
-                    ->action(function (Collection $records, array $data): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->notAioManaged()->update(['can_merge' => true]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['can_merge' => true], fn (Builder $query) => $query->notAioManaged());
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1310,8 +1322,9 @@ class VodResource extends Resource implements CopilotResource
                 BulkAction::make('disable-merge')
                     ->label(__('Disable Merge'))
                     ->color('warning')
-                    ->action(function (Collection $records, array $data): void {
-                        $records->each(fn ($channel) => $channel->update([
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::lazySelectedRecords($recordsQuery)->each(fn (Channel $channel) => $channel->update([
                             'can_merge' => false,
                         ]));
                     })->after(function () {
@@ -1430,10 +1443,9 @@ class VodResource extends Resource implements CopilotResource
             BulkModalActionGroup::section('Probing', [
                 BulkAction::make('enable-probing')
                     ->label(__('Enable Probing'))
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->notAioManaged()->update(['probe_enabled' => true]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['probe_enabled' => true], fn (Builder $query) => $query->notAioManaged());
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1450,10 +1462,9 @@ class VodResource extends Resource implements CopilotResource
                 BulkAction::make('disable-probing')
                     ->label(__('Disable Probing'))
                     ->color('warning')
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->update(['probe_enabled' => false]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['probe_enabled' => false]);
                     })->after(function () {
                         Notification::make()
                             ->success()
@@ -1469,8 +1480,9 @@ class VodResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Disable now')),
                 BulkAction::make('probe-streams')
                     ->label(__('Probe Streams'))
-                    ->action(function (Collection $records): void {
-                        $ids = $records->pluck('id')->all();
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        $ids = PlaylistService::selectedRecordIds($recordsQuery);
                         $start = now();
 
                         $chunks = collect(array_chunk($ids, 50))
@@ -1514,10 +1526,9 @@ class VodResource extends Resource implements CopilotResource
             BulkModalActionGroup::section('Enable / Disable', [
                 BulkAction::make('enable')
                     ->label(__('Enable selected'))
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->update(['enabled' => true]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['enabled' => true]);
                     })->after(function () {
                         SyncPlexDvrJob::dispatchIfConfigured(trigger: 'vod_bulk_enable');
                         Notification::make()
@@ -1535,10 +1546,9 @@ class VodResource extends Resource implements CopilotResource
                     ->modalSubmitActionLabel(__('Yes, enable now')),
                 BulkAction::make('disable')
                     ->label(__('Disable selected'))
-                    ->action(function (Collection $records): void {
-                        foreach ($records->chunk(100) as $chunk) {
-                            Channel::whereIn('id', $chunk->pluck('id'))->update(['enabled' => false]);
-                        }
+                    ->fetchSelectedRecords(false)
+                    ->action(function (Builder $recordsQuery): void {
+                        PlaylistService::updateSelectedRecords($recordsQuery, ['enabled' => false]);
                     })->after(function () {
                         SyncPlexDvrJob::dispatchIfConfigured(trigger: 'vod_bulk_disable');
                         Notification::make()
@@ -1708,12 +1718,13 @@ class VodResource extends Resource implements CopilotResource
                         )
                         ->columnSpan(1)
                         ->helperText(__('Gracenote station ID'))
-                        ->type('number')
+                        ->numeric()
                         ->rules(['numeric', 'min:0']),
                     TextInput::make('channel')
                         ->label(__('Channel No.'))
                         ->hint(__('tvg-chno'))
                         ->columnSpan(1)
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
                     TextInput::make('shift')
                         ->label(__('Time Shift'))
@@ -1722,7 +1733,7 @@ class VodResource extends Resource implements CopilotResource
                             'heroicon-m-question-mark-circle',
                             tooltip: __('Time-shift is features that enable you to access content that has already been broadcast or is currently being broadcast, but at a different time than the original schedule. Time-shift allows you to pause, rewind, or fast-forward live TV, giving you more control over your viewing experience. Your provider must support this feature for it to work.')
                         )
-                        ->type('number')
+                        ->integer()
                         ->placeholder(0)
                         ->columnSpan(1)
                         ->rules(['numeric', 'min:0']),
@@ -1912,7 +1923,7 @@ class VodResource extends Resource implements CopilotResource
                         )
                         ->columnSpan(1)
                         ->placeholder(__('0'))
-                        ->type('number')
+                        ->numeric()
                         ->helperText(__('Indicates the shift of the program schedule, use the values -2,-1,0,1,2,.. and so on.'))
                         ->rules(['nullable', 'numeric']),
                 ]),
@@ -1930,16 +1941,19 @@ class VodResource extends Resource implements CopilotResource
                         ->label(__('Year'))
                         ->helperText(__('The year of the VOD content.'))
                         ->placeholder(__('2000'))
+                        ->integer()
                         ->rules(['nullable', 'integer', 'digits:4']),
                     TextInput::make('rating')
                         ->label(__('Rating'))
                         ->helperText(__('10 based rating of the VOD content.'))
                         ->placeholder(__('8.7'))
+                        ->numeric()
                         ->rules(['nullable', 'numeric', 'max:10']),
                     TextInput::make('rating_5based')
                         ->label(__('Rating (5-based)'))
                         ->helperText(__('The rating of the VOD content on a scale of 0 to 5.'))
                         ->placeholder(__('5'))
+                        ->numeric()
                         ->rules(['nullable', 'numeric', 'min:0', 'max:5']),
 
                     // Info fields - Basic Details
@@ -1972,19 +1986,19 @@ class VodResource extends Resource implements CopilotResource
                         ->label(__('Duration (Seconds)'))
                         ->helperText(__('Duration in seconds.'))
                         ->placeholder(__('5400'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
                     TextInput::make('info.episode_run_time')
                         ->label(__('Episode Runtime'))
                         ->helperText(__('Episode runtime in minutes.'))
                         ->placeholder(__('45'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
                     TextInput::make('info.bitrate')
                         ->label(__('Bitrate'))
                         ->helperText(__('Video bitrate in kbps.'))
                         ->placeholder(__('5000'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
 
                     // Content Classification
@@ -2014,7 +2028,7 @@ class VodResource extends Resource implements CopilotResource
                         ->label(__('Kinopoisk Rating Count'))
                         ->helperText(__('Number of ratings on Kinopoisk.'))
                         ->placeholder(__('15000'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
 
                     // External IDs and URLs
@@ -2022,7 +2036,7 @@ class VodResource extends Resource implements CopilotResource
                         ->label(__('TMDB ID'))
                         ->helperText(__('The Movie Database ID.'))
                         ->placeholder(__('123456'))
-                        ->type('number')
+                        ->integer()
                         ->rules(['nullable', 'integer', 'min:0']),
                     TextInput::make('info.kinopoisk_url')
                         ->label(__('Kinopoisk URL'))

@@ -45,7 +45,6 @@ use Filament\Http\Middleware\DisableBladeIconComponents;
 use Filament\Http\Middleware\DispatchServingFilamentEvent;
 use Filament\Navigation\NavigationBuilder;
 use Filament\Panel;
-use Filament\PanelProvider;
 use Filament\Support\Colors\Color;
 use Filament\Support\Enums\Width;
 use Filament\Support\Facades\FilamentView;
@@ -60,7 +59,7 @@ use Illuminate\View\Middleware\ShareErrorsFromSession;
 use ShuvroRoy\FilamentSpatieLaravelBackup\FilamentSpatieLaravelBackupPlugin;
 use Throwable;
 
-class AdminPanelProvider extends PanelProvider
+class AdminPanelProvider extends DeferrablePanelProvider
 {
     public function panel(Panel $panel): Panel
     {
@@ -316,7 +315,7 @@ class AdminPanelProvider extends PanelProvider
             // Custom base URL is only the API root. The selected gateway appends
             // /responses or /chat/completions depending on the provider driver.
             if (! empty($s['copilot_url']) && CopilotProvider::supportsCustomUrl($provider)) {
-                config(["ai.providers.{$provider}.url" => $s['copilot_url']]);
+                config(["ai.providers.{$provider}.url" => CopilotProvider::normalizeUrl($provider, $s['copilot_url'])]);
             }
 
             $defaultPrompt = $this->defaultCopilotSystemPrompt();
